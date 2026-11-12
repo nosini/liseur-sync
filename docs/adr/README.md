@@ -94,6 +94,16 @@ loose ends that must come before any of it, are in
 | [0068](0068-vocabulary-sync.md) | Vocabulary Builder words and their reviews sync | Now | Accepted; implemented | Words are compare-and-set documents with a generation that bumps on resurrection, reviews are immutable events bound to a word generation, one per-user feed carries both, and clients derive the schedule from the events |
 | [0069](0069-mcp-for-assistants.md) | A read-only MCP endpoint for assistants | Now | Accepted; implemented | Off by default; OAuth 2.1 with PKCE S256, allowlisted client metadata documents or admin-registered clients and no open registration, audience-bound rotating tokens that work nowhere else, consent in the web UI, read-only scoped tools over the reader's own data, and book text bounded per call and per hour |
 
+### Fork ADRs
+
+Decisions that exist only in this fork are numbered `fork-NNNN` and cited as
+`ADR-FNNN`, so upstream's sequence stays upstream's and never collides with
+them.
+
+| ADR | Title | Phase | Status | Decision |
+| --- | --- | --- | --- | --- |
+| [F001](fork-0001-readers-manage-their-own-mirror.md) | Readers manage their own KOReader mirror | Now | Accepted; implemented | One sealed KOReader-sync mirror per account from the Devices settings, beside the operator's mirrors; a key file outside the database, public peers unless the operator allows an origin, live reload with the old worker joined first, a unique keyed target digest so no two accounts share a remote account, and a fork-only migration ledger |
+
 ## Convention
 
 - Files use a four-digit sequence: `NNNN-short-title.md`.

@@ -39,6 +39,7 @@ const (
 	settingsDevicesOPDS     = "opds"
 	// AI assistants connected over OAuth (ADR-0069).
 	settingsDevicesAssistants = "assistants"
+	settingsDevicesMirror     = "mirror"
 )
 
 const (
@@ -105,6 +106,7 @@ type settingsDevicesView struct {
 	Kosync   []store.KosyncDevice
 	Koplugin []store.KopluginDevice
 	Base     string
+	Mirror   personalMirrorView
 
 	Assistants assistantsView
 }
@@ -234,7 +236,7 @@ func settingsDevicesHref(prefix, view string) string {
 // devicesView turns whatever the query held into a view that exists.
 func devicesView(view string) string {
 	switch view {
-	case settingsDevicesApps, settingsDevicesOPDS, settingsDevicesAssistants:
+	case settingsDevicesApps, settingsDevicesOPDS, settingsDevicesAssistants, settingsDevicesMirror:
 		return view
 	}
 	return settingsDevicesEReaders
@@ -472,6 +474,8 @@ func (s *Server) renderSettings(
 		view.Devices.View = currentView
 		if currentView == settingsDevicesAssistants {
 			view.Devices.Assistants = s.assistantsFor(r, u.ID)
+		} else if currentView == settingsDevicesMirror {
+			view.Devices.Mirror = s.personalMirrorView(r.Context(), u)
 		}
 	case settingsAdmin:
 		if adminView == "" {
@@ -617,6 +621,8 @@ func (s *Server) settingsAdmin(
 				})
 			}
 		}
+		view.Mirror.Host, view.Mirror.Enabled, view.Mirror.Saved =
+			s.personalMirrorHost(r.Context(), target.ID)
 		v.User = view
 		v.HasUser = true
 	case settingsAdminMirror:

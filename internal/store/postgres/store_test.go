@@ -54,7 +54,7 @@ func reset(t *testing.T, s *Store) {
 		"koplugin_devices", "pairing_codes", "invites", "auth_sessions",
 		"oauth_tokens", "oauth_codes", "oauth_grants", "oauth_clients",
 		"token_scopes", "tokens", "device_settings", "user_settings",
-		"user_mirrors", "fork_user_mirrors", "users", "schema_migrations",
+		"user_mirrors", "fork_user_mirrors", "users", "schema_migrations", "fork_migrations",
 	}
 	for _, tbl := range tables {
 		if _, err := s.db.ExecContext(context.Background(),
