@@ -35,15 +35,18 @@ type Catalog interface {
 	) (store.ReconcileResult, error)
 }
 
-// Reconciler runs passes over folders. It holds no per-folder state:
-// running a pass twice is running it once, which is what lets the
-// watcher fire one whenever it likes.
+// Reconciler runs passes over folders. It holds no per-folder state
+// that decides anything: running a pass twice is running it once, which
+// is what lets the watcher fire one whenever it likes. The one thing it
+// keeps between passes is a memo of Calibre cover digests, which only
+// saves reads (coverMemo).
 type Reconciler struct {
 	catalog Catalog
 	limits  ScanLimits
 	epub    epub.Limits
 	log     *slog.Logger
 	now     func() time.Time
+	covers  coverMemo
 }
 
 // NewReconciler builds a reconciler. now is injectable because the
@@ -160,9 +163,15 @@ func (r *Reconciler) reconcilePlain(
 // either moving is a case the next full re-read catches rather than one
 // worth hashing every file on every pass to detect.
 func unchanged(prior store.KnownBook, file ScannedFile) bool {
-	return prior.SizeBytes == file.SizeBytes &&
+	return sameStat(prior, file.SizeBytes, file.ModifiedAt)
+}
+
+// sameStat compares a stat with what the catalog recorded, the
+// modification time to the second.
+func sameStat(prior store.KnownBook, size int64, mtime time.Time) bool {
+	return prior.SizeBytes == size &&
 		prior.MTime.UTC().Truncate(time.Second).
-			Equal(file.ModifiedAt.UTC().Truncate(time.Second))
+			Equal(mtime.UTC().Truncate(time.Second))
 }
 
 // seenAsBefore records an unchanged file without re-reading it. Only the

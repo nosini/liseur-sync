@@ -38,7 +38,7 @@ func TestAStaleFormatRowFallsThroughToTheFileOnDisk(t *testing.T) {
 		},
 	}
 	obs, err := testReconciler(newFakeCatalog()).readCalibreBookFormats(
-		context.Background(), opened, book, book.ReadableFormats())
+		context.Background(), &calibrePass{root: opened, seen: map[string]coverStat{}}, book, book.ReadableFormats())
 	if err != nil {
 		t.Fatalf("a book whose KEPUB is on the disk was called unreadable: %v", err)
 	}
@@ -80,7 +80,7 @@ func TestThePreferredFormatWinsWhenBothAreOnDisk(t *testing.T) {
 		},
 	}
 	obs, err := testReconciler(newFakeCatalog()).readCalibreBookFormats(
-		context.Background(), opened, book, book.ReadableFormats())
+		context.Background(), &calibrePass{root: opened, seen: map[string]coverStat{}}, book, book.ReadableFormats())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestABookWithNoFileAtAllIsStillUnreadable(t *testing.T) {
 		},
 	}
 	if _, err := testReconciler(newFakeCatalog()).readCalibreBookFormats(
-		context.Background(), opened, book, book.ReadableFormats()); err == nil {
+		context.Background(), &calibrePass{root: opened, seen: map[string]coverStat{}}, book, book.ReadableFormats()); err == nil {
 		t.Fatal("a book with no file on the disk was read successfully")
 	}
 }

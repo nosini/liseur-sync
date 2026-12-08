@@ -11,7 +11,9 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/chmouel/liseur-sync/internal/calibre"
 	"github.com/chmouel/liseur-sync/internal/store"
@@ -49,6 +51,15 @@ func IsCalibreFolder(rootPath string) bool {
 //     them. Reading a few thousand rows out of a local SQLite file is
 //     cheap.
 //
+// The file's bytes are another matter. Hashing every book and every
+// cover.jpg on every pass reads the whole library each time — every
+// half hour, and again after every write Calibre makes to metadata.db
+// — and on a library of a few gigabytes that is hundreds of gigabytes
+// of reads a day for digests that did not change. So the digests, and
+// only the digests, sit behind the same stat gate a plain folder uses:
+// a file whose path, size and modification time all match what was
+// recorded keeps its recorded digest without being opened.
+//
 // Nothing is written: metadata.db is opened read-only, and no seam is
 // left here for a future write side.
 func (r *Reconciler) reconcileCalibre(
@@ -81,10 +92,15 @@ func (r *Reconciler) reconcileCalibre(
 	if err != nil {
 		return store.ReconcileResult{}, err
 	}
-	priorStatus := make(map[int64]store.BookStatus, len(known))
+	pass := &calibrePass{
+		root:   root,
+		prior:  make(map[int64]store.KnownBook, len(known)),
+		covers: r.covers.forFolder(folder.ID),
+		seen:   map[string]coverStat{},
+	}
 	for _, b := range known {
 		if b.CalibreID != nil {
-			priorStatus[*b.CalibreID] = b.Status
+			pass.prior[*b.CalibreID] = b
 		}
 	}
 
@@ -120,7 +136,7 @@ func (r *Reconciler) reconcileCalibre(
 			})
 			continue
 		}
-		obs, err := r.readCalibreBookFormats(ctx, root, book, formats)
+		obs, err := r.readCalibreBookFormats(ctx, pass, book, formats)
 		if err != nil {
 			// A file that is simply not there is a complete observation,
 			// not a failure to look: metadata.db lists the book, the
@@ -137,7 +153,7 @@ func (r *Reconciler) reconcileCalibre(
 				// here would repeat every pass, forever. A half-hourly
 				// reminder is noise an operator learns to ignore, which
 				// is worse than silence.
-				switch priorStatus[book.ID] {
+				switch pass.prior[book.ID].Status {
 				case store.BookActive:
 					transitions = append(transitions, transition{
 						"calibre book has no file on disk",
@@ -166,7 +182,7 @@ func (r *Reconciler) reconcileCalibre(
 		// The other half of the transition: the file is back, so the
 		// store will return the row to active, and the log says which
 		// book that was rather than leaving a bare returned=1 counter.
-		if priorStatus[book.ID] == store.BookMissing {
+		if pass.prior[book.ID].Status == store.BookMissing {
 			transitions = append(transitions, transition{
 				"calibre book has a file on disk again",
 				book.ID, book.Title})
@@ -178,6 +194,7 @@ func (r *Reconciler) reconcileCalibre(
 	if err != nil {
 		return store.ReconcileResult{}, err
 	}
+	r.covers.replace(folder.ID, pass.seen)
 	for _, tr := range transitions {
 		r.log.Info(tr.msg, "folder", folder.ID,
 			"calibre_id", tr.calibreID, "title", tr.title)
@@ -195,6 +212,17 @@ func (r *Reconciler) reconcileCalibre(
 	return result, nil
 }
 
+// calibrePass is what one pass over a Calibre library carries from
+// book to book: the open root, what the catalog recorded for each
+// Calibre id, and the cover stats the previous pass left behind
+// alongside the ones this pass is collecting.
+type calibrePass struct {
+	root   *os.Root
+	prior  map[int64]store.KnownBook
+	covers map[string]coverStat
+	seen   map[string]coverStat
+}
+
 // readCalibreBookFormats reads the first of a book's formats that is
 // actually on the disk.
 //
@@ -207,11 +235,11 @@ func (r *Reconciler) reconcileCalibre(
 // The error returned when every format fails is the first one, which is
 // the one about the format the library prefers.
 func (r *Reconciler) readCalibreBookFormats(
-	ctx context.Context, root *os.Root, book calibre.Book, formats []calibre.Format,
+	ctx context.Context, pass *calibrePass, book calibre.Book, formats []calibre.Format,
 ) (store.ObservedBook, error) {
 	var first error
 	for _, format := range formats {
-		obs, err := r.readCalibreBook(ctx, root, book, format)
+		obs, err := r.readCalibreBook(ctx, pass, book, format)
 		if err == nil {
 			return obs, nil
 		}
@@ -230,33 +258,15 @@ func (r *Reconciler) readCalibreBookFormats(
 }
 
 // readCalibreBook builds one observation from Calibre's row plus the
-// stat and digest of the file it names.
+// stat and digests of the file it names.
 func (r *Reconciler) readCalibreBook(
-	ctx context.Context, root *os.Root, book calibre.Book, format calibre.Format,
+	ctx context.Context, pass *calibrePass, book calibre.Book, format calibre.Format,
 ) (store.ObservedBook, error) {
 	relative := book.RelativePath(format)
 	if !SafeRelativePath(relative) {
 		return store.ObservedBook{}, ErrUnsafePath
 	}
-	opened, err := root.OpenFile(relative, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return store.ObservedBook{}, err
-	}
-	defer opened.Close()
-	info, err := opened.Stat()
-	if err != nil {
-		return store.ObservedBook{}, err
-	}
-	if !info.Mode().IsRegular() {
-		return store.ObservedBook{}, ErrUnsafePath
-	}
-	digest := sha256.New()
-	if _, err := io.Copy(digest, opened); err != nil {
-		return store.ObservedBook{}, err
-	}
-	// Read positionally, so it does not disturb the offset the copy
-	// above left behind.
-	fingerprint, err := workident.PartialMD5(opened, info.Size())
+	file, err := calibreBookFile(pass, book.ID, relative)
 	if err != nil {
 		return store.ObservedBook{}, err
 	}
@@ -265,10 +275,10 @@ func (r *Reconciler) readCalibreBook(
 	obs := store.ObservedBook{
 		CalibreID:        &calibreID,
 		RelativePath:     relative,
-		SizeBytes:        info.Size(),
-		MTime:            info.ModTime().UTC(),
-		ContentSHA256:    hex.EncodeToString(digest.Sum(nil)),
-		PartialMD5:       fingerprint,
+		SizeBytes:        file.size,
+		MTime:            file.mtime,
+		ContentSHA256:    file.sha256,
+		PartialMD5:       file.partialMD5,
 		OriginalFilename: path.Base(relative),
 		MediaType:        "application/epub+zip",
 		Title:            book.Title,
@@ -296,19 +306,88 @@ func (r *Reconciler) readCalibreBook(
 		obs.Identifiers = append(obs.Identifiers,
 			store.BookIdentifier{Scheme: scheme, Value: value})
 	}
-	if cover, digest, ok := coverStamp(ctx, root, book); ok {
+	if cover, digest, ok := coverStamp(ctx, pass, book); ok {
 		obs.CoverRelativePath = &cover
 		obs.CoverSHA256 = digest
 	}
 	return obs, nil
 }
 
+// bookFile is the stat and digests of one publication file.
+type bookFile struct {
+	size       int64
+	mtime      time.Time
+	sha256     string
+	partialMD5 string
+}
+
+// calibreBookFile stats and digests a Calibre book's file.
+//
+// A file the catalog already holds for this Calibre id, at this path,
+// with the same size and modification time, keeps the digests recorded
+// for it and is never opened. That is the stat gate a plain folder
+// uses, with the same blind spot — bytes rewritten in place within the
+// same second at the same size — and it leaves everything else about
+// the book to metadata.db, which is still read in full on every pass.
+// A row that has no fingerprint yet does not qualify, so the one read
+// that fills it in still happens.
+func calibreBookFile(pass *calibrePass, calibreID int64, relative string) (bookFile, error) {
+	if prior, ok := pass.prior[calibreID]; ok && prior.RelativePath == relative &&
+		prior.ContentSHA256 != "" && prior.PartialMD5 != "" {
+		// Lstat, not Stat: a symlink fails the regular-file test and
+		// falls through to the open below, which refuses it exactly as
+		// it always has.
+		info, err := pass.root.Lstat(relative)
+		if err == nil && info.Mode().IsRegular() &&
+			sameStat(prior, info.Size(), info.ModTime()) {
+			return bookFile{
+				size:       info.Size(),
+				mtime:      info.ModTime().UTC(),
+				sha256:     prior.ContentSHA256,
+				partialMD5: prior.PartialMD5,
+			}, nil
+		}
+	}
+
+	opened, err := pass.root.OpenFile(relative, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return bookFile{}, err
+	}
+	defer opened.Close()
+	info, err := opened.Stat()
+	if err != nil {
+		return bookFile{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return bookFile{}, ErrUnsafePath
+	}
+	digest := sha256.New()
+	if _, err := io.Copy(digest, opened); err != nil {
+		return bookFile{}, err
+	}
+	// Read positionally, so it does not disturb the offset the copy
+	// above left behind.
+	fingerprint, err := workident.PartialMD5(opened, info.Size())
+	if err != nil {
+		return bookFile{}, err
+	}
+	return bookFile{
+		size:       info.Size(),
+		mtime:      info.ModTime().UTC(),
+		sha256:     hex.EncodeToString(digest.Sum(nil)),
+		partialMD5: fingerprint,
+	}, nil
+}
+
 // coverStamp records the curator's chosen cover.jpg by digest, so a
 // replaced cover invalidates the cache instead of being served stale
 // under a key naming the old image. A missing cover is not a failure:
 // the publication's own is rendered on demand.
+//
+// A cover whose size and modification time match what the previous
+// pass saw keeps that pass's digest without being read again.
 func coverStamp(
-	ctx context.Context, root *os.Root, book calibre.Book,
+	ctx context.Context, pass *calibrePass, book calibre.Book,
 ) (string, string, bool) {
 	if !book.HasCover {
 		return "", "", false
@@ -320,7 +399,14 @@ func coverStamp(
 	if !SafeRelativePath(relative) {
 		return "", "", false
 	}
-	opened, err := root.OpenFile(relative, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if info, err := pass.root.Lstat(relative); err == nil && info.Mode().IsRegular() {
+		if before, ok := pass.covers[relative]; ok &&
+			before.size == info.Size() && before.mtime.Equal(info.ModTime()) {
+			pass.seen[relative] = before
+			return relative, before.digest, true
+		}
+	}
+	opened, err := pass.root.OpenFile(relative, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return "", "", false
 	}
@@ -333,5 +419,44 @@ func coverStamp(
 	if _, err := io.Copy(digest, io.LimitReader(opened, MaxCoverBytes)); err != nil {
 		return "", "", false
 	}
-	return relative, hex.EncodeToString(digest.Sum(nil)), true
+	sum := hex.EncodeToString(digest.Sum(nil))
+	pass.seen[relative] = coverStat{size: info.Size(), mtime: info.ModTime(), digest: sum}
+	return relative, sum, true
+}
+
+// coverStat is what a pass remembers of a cover.jpg it hashed.
+type coverStat struct {
+	size   int64
+	mtime  time.Time
+	digest string
+}
+
+// coverMemo holds, per folder, the covers the last pass hashed, so the
+// next one can tell which need hashing again.
+//
+// It lives in memory only. The catalog records a cover's digest but not
+// its stat, and reading every cover once more after a restart costs
+// less than a schema change would. It saves reads and decides nothing:
+// a pass with an empty memo reaches the same digests by hashing. Each
+// pass replaces its folder's map whole rather than editing it, so a
+// cover the library no longer lists does not linger, and a map handed
+// to a pass is never written to while it reads it.
+type coverMemo struct {
+	mu       sync.Mutex
+	byFolder map[string]map[string]coverStat
+}
+
+func (m *coverMemo) forFolder(folderID string) map[string]coverStat {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.byFolder[folderID]
+}
+
+func (m *coverMemo) replace(folderID string, covers map[string]coverStat) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.byFolder == nil {
+		m.byFolder = map[string]map[string]coverStat{}
+	}
+	m.byFolder[folderID] = covers
 }
